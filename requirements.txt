@@ -4,4 +4,5 @@ torch
 torchvision
 safetensors
 pandas
+st-gsheets-connection
 plotly
