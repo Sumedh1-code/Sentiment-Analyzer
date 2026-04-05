@@ -4,8 +4,6 @@ torch
 torchvision
 safetensors
 pandas
-st-gsheets-connection
 plotly
-gspread        
+gspread
 google-auth
-oauth2client
