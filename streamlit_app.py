@@ -5,6 +5,7 @@ from datetime import datetime
 import time
 import plotly.graph_objects as go
 import json
+import os
 from streamlit_gsheets import GSheetsConnection
 
 # --- PAGE CONFIG ---
@@ -23,28 +24,36 @@ st.markdown("""
     """, unsafe_allow_html=True)
 
 # --- CLOUD DATA LOGGING (GOOGLE SHEETS) ---
+# ✅ FIX: Docker Spaces inject secrets as ENV VARS, not st.secrets
 def get_connection():
     try:
-        # Step 1: Wait a moment for the HF Vault to mount
-        if "GSHEETS_JSON" not in st.secrets or "GSHEETS_URL" not in st.secrets:
-            # Instead of crashing, we show a friendly wait message
-            st.warning("🚀 System Initializing... Connecting to Cloud Vault.")
+        # Read from environment variables (correct for Docker Spaces)
+        json_secrets = os.environ.get("GSHEETS_JSON")
+        sheet_url = os.environ.get("GSHEETS_URL")
+
+        # Fallback: try st.secrets (works if running locally or Streamlit SDK Space)
+        if not json_secrets:
+            json_secrets = st.secrets.get("GSHEETS_JSON")
+        if not sheet_url:
+            sheet_url = st.secrets.get("GSHEETS_URL")
+
+        if not json_secrets or not sheet_url:
+            st.error("❌ Secrets not found. Please add GSHEETS_JSON and GSHEETS_URL in Space Settings → Secrets.")
             st.stop()
-            
-        # Step 2: Retrieve verified secrets
-        json_secrets = st.secrets["GSHEETS_JSON"]
-        sheet_url = st.secrets["GSHEETS_URL"]
-        
-        # Step 3: Parse and connect
+
         creds_dict = json.loads(json_secrets)
-        return st.connection("gsheets", type=GSheetsConnection, credentials=creds_dict), sheet_url
+        conn = st.connection("gsheets", type=GSheetsConnection, credentials=creds_dict)
+        return conn, sheet_url
+
+    except json.JSONDecodeError:
+        st.error("❌ GSHEETS_JSON is not valid JSON. Please re-paste your service account key.")
+        st.stop()
     except Exception as e:
-        st.error(f"Waiting for Vault access... (Technical Error: {e})")
+        st.error(f"❌ Connection Failed: {e}")
         st.stop()
 
 # --- INITIALIZATION ---
-# Use session state so we don't re-connect on every click
-if 'conn' not in st.session_state:
+if 'conn' not in st.session_state or 'url' not in st.session_state:
     conn, GSHEETS_URL = get_connection()
     st.session_state.conn = conn
     st.session_state.url = GSHEETS_URL
@@ -52,11 +61,16 @@ else:
     conn = st.session_state.conn
     GSHEETS_URL = st.session_state.url
 
+# --- SAVE TO GOOGLE SHEETS ---
 def save_to_cloud(text, ai_label, ai_score, corrected_label=None):
     try:
-        # worksheet name must match your Google Sheet tab exactly
         existing_data = conn.read(spreadsheet=GSHEETS_URL, worksheet="Sheet1", ttl=0)
-        
+
+        # ✅ FIX: Ensure columns exist even if sheet is empty
+        expected_cols = ["Timestamp", "Text", "AI_Label", "Confidence", "Correction"]
+        if existing_data.empty or list(existing_data.columns) != expected_cols:
+            existing_data = pd.DataFrame(columns=expected_cols)
+
         new_entry = pd.DataFrame([{
             "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "Text": text,
@@ -85,7 +99,7 @@ with col_h1:
     st.title("Sentiment Analyzer")
     st.caption("Advanced Bilingual Sentiment Analysis for English, Hindi & Hinglish")
 
-# Sidebar Stats
+# --- SIDEBAR STATS ---
 with st.sidebar:
     st.markdown("### 🛠️ ENGINE STATUS")
     try:
@@ -93,10 +107,11 @@ with st.sidebar:
         st.metric("Total Ingested", len(df_log))
         st.divider()
         st.download_button("📤 Export Dataset", df_log.to_csv(index=False), "engine_feedback.csv", "text/csv")
-    except:
+    except Exception as e:
         st.info("Engine is connecting to cloud...")
+        df_log = pd.DataFrame()  # ✅ FIX: Prevent NameError later if sidebar fails
 
-# Main Logic
+# --- MAIN LOGIC ---
 classifier = load_engine(MODEL_PATH)
 
 if classifier:
@@ -110,7 +125,7 @@ if classifier:
 
         label = result['label']
         score = result['score']
-        
+
         emoji_map = {"Positive": "🟢", "Neutral": "🟡", "Negative": "🔴"}
         color = "#00ff88" if "POS" in label.upper() else "#ff4b4b" if "NEG" in label.upper() else "#ffaa00"
 
@@ -125,8 +140,8 @@ if classifier:
         col_chart, col_feed = st.columns([1, 2])
         with col_chart:
             fig = go.Figure(go.Indicator(
-                mode = "gauge+number", value = score * 100,
-                gauge = {'axis': {'range': [None, 100]}, 'bar': {'color': color}, 'bgcolor': "rgba(0,0,0,0)"}
+                mode="gauge+number", value=score * 100,
+                gauge={'axis': {'range': [None, 100]}, 'bar': {'color': color}, 'bgcolor': "rgba(0,0,0,0)"}
             ))
             fig.update_layout(height=280, margin=dict(t=50, b=50, l=40, r=40), paper_bgcolor='rgba(0,0,0,0)', font={'color': "#fff"})
             st.plotly_chart(fig, use_container_width=True)
@@ -137,20 +152,21 @@ if classifier:
             with c1:
                 if st.button("CONFIRM ACCURACY"):
                     if save_to_cloud(user_input, label, score):
-                        st.toast("Logic logged to cloud database.")
+                        st.toast("✅ Logic logged to cloud database.")
                         time.sleep(1.0)
                         st.rerun()
             with c2:
                 correction = st.selectbox("OVERRIDE LABEL:", ["Positive", "Neutral", "Negative"])
                 if st.button("FORCE UPDATE ENGINE"):
                     if save_to_cloud(user_input, label, score, corrected_label=correction):
-                        st.toast(f"Engine forced to {correction}")
+                        st.toast(f"✅ Engine forced to {correction}")
                         time.sleep(1.0)
                         st.rerun()
 
 # --- RECENT LOGS ---
 try:
-    with st.expander("📂 VIEW SYSTEM LOGS"):
-        st.dataframe(df_log.tail(10), use_container_width=True)
-except:
-    pass
+    if not df_log.empty:
+        with st.expander("📂 VIEW SYSTEM LOGS"):
+            st.dataframe(df_log.tail(10), use_container_width=True)
+except Exception:
+    pass  # ✅ FIX: Silent fail if df_log never loaded
